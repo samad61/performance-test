@@ -1,5 +1,5 @@
 {
-  "last_test_no": 1,
+  "last_test_no": 2,
   "last_column_index": 0,
   "last_column": "A",
   "history": [
@@ -11,6 +11,15 @@
       "build": "",
       "run_id": "50133312377",
       "at": "2026-12-17T19:03:43Z"
+    },
+    {
+      "test": "TEST-02",
+      "column": "A",
+      "rows": 1501,
+      "forced": true,
+      "build": "",
+      "run_id": "50135519546",
+      "at": "2026-12-17T19:14:11Z"
     }
   ]
 }
