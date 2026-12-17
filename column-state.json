@@ -1,43 +1,5 @@
 {
-  "last_test_no": 4,
-  "last_column_index": 1,
-  "last_column": "B",
-  "history": [
-    {
-      "test": "TEST-01",
-      "column": "A",
-      "rows": 1501,
-      "forced": true,
-      "build": "",
-      "run_id": "50133312377",
-      "at": "2026-12-17T19:03:43Z"
-    },
-    {
-      "test": "TEST-02",
-      "column": "A",
-      "rows": 1501,
-      "forced": true,
-      "build": "",
-      "run_id": "50135519546",
-      "at": "2026-12-17T19:14:11Z"
-    },
-    {
-      "test": "TEST-03",
-      "column": "A",
-      "rows": 1501,
-      "forced": true,
-      "build": "",
-      "run_id": "50137222368",
-      "at": "2026-12-17T19:22:42Z"
-    },
-    {
-      "test": "TEST-04",
-      "column": "B",
-      "rows": 1501,
-      "forced": true,
-      "build": "",
-      "run_id": "50170782530",
-      "at": "2026-12-17T22:16:07Z"
-    }
-  ]
+  "last_column_index": -1,
+  "last_column": null,
+  "history": []
 }
