@@ -1,1 +1,23 @@
+execution:
+  - scenario: performance-test
+    concurrency: 5
+    ramp-up: 30s
+    hold-for: 10m
+    write-xml-jtl: error
 
+scenarios:
+  performance-test:
+    script: jmeter/performance-test.jmx
+
+modules:
+  jmeter:
+    memory-xmx: 2G
+    properties:
+      username_column: column1
+      PASSWORD: ""
+      log_level.jmeter: WARN
+      log_level.jmeter.util: WARN
+
+reporting:
+  - module: final-stats
+  - module: console
