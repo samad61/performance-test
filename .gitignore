@@ -1,1 +1,5 @@
 
+# generated on every run
+selected_users.csv
+artifacts/
+__pycache__/
