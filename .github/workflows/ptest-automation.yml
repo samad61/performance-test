@@ -89,16 +89,40 @@ jobs:
             [[ "$THREADS_IN" =~ ^[1-9][0-9]*$ ]] || { echo "::error::concurrency must be a whole number"; exit 1; }
             threads="$THREADS_IN"
           else
-            threads=$(yq '.execution[0].concurrency // 1' application_cicd.yml)
+            # execution: may be a list or a single block
+            threads=$(python3 -c "import yaml; e=yaml.safe_load(open('application_cicd.yml')).get('execution') or {}; e=e[0] if isinstance(e,list) else e; print(int(e.get('concurrency') or 1))")
           fi
           if [ -n "$HOLD_IN" ]; then
             [[ "$HOLD_IN" =~ ^[0-9]+[smh]?$ ]] || { echo "::error::hold_for must look like 900, 15m or 1h"; exit 1; }
           fi
-          [ -f performance-test.jmx ] || { echo "::error::Missing performance-test.jmx"; exit 1; }
-          grep -qE 'users_file|selected_users\.csv' performance-test.jmx || \
-            echo "::warning::performance-test.jmx does not read selected_users.csv; set its CSV Data Set Config filename to \${__P(users_file,selected_users.csv)}"
-          grep -q 'JSR223' performance-test.jmx && \
-            echo "::warning::performance-test.jmx still contains JSR223 elements; remove the old column-loading scripts"
+          # The .jmx Taurus will load = the "script:" in application_cicd.yml (relative to the repo root)
+          jmx=$(python3 - <<'PY'
+          import yaml
+          def find(node):
+              if isinstance(node, dict):
+                  if isinstance(node.get("script"), str):
+                      return node["script"]
+                  node = list(node.values())
+              if isinstance(node, list):
+                  for item in node:
+                      found = find(item)
+                      if found:
+                          return found
+              return ""
+          print(find(yaml.safe_load(open("application_cicd.yml"))))
+          PY
+          )
+          [ -n "$jmx" ] || { echo "::error::No 'script:' found in application_cicd.yml"; exit 1; }
+          if [ ! -f "$jmx" ]; then
+            echo "::error::application_cicd.yml points to '$jmx', which is not in the repo. Found: $(git ls-files '*.jmx' | tr '\n' ' ')"
+            exit 1
+          fi
+          grep -qE 'users_file|selected_users\.csv' "$jmx" || \
+            echo "::warning::$jmx does not read selected_users.csv; set its CSV Data Set Config filename to \${__P(users_file,selected_users.csv)}"
+          if grep -q 'JSR223' "$jmx"; then
+            echo "::warning::$jmx still contains JSR223 elements; remove the old column-loading scripts"
+          fi
+          echo "Test plan: $jmx"
           echo "threads=$threads" >> "$GITHUB_OUTPUT"
 
       - name: Pick column and generate selected_users.csv
@@ -126,6 +150,8 @@ jobs:
           if os.environ.get("USER_PASSWORD"):          # only when the secret is set
               props["user_password"] = os.environ["USER_PASSWORD"]
           cfg = {
+              # fixed folder, so the upload and checks below always find the results
+              "settings": {"artifacts-dir": os.path.join(ws, "artifacts")},
               "modules": {
                   "blazemeter": {
                       "token": f'{os.environ["BZ_ID"]}:{os.environ["BZ_SECRET"]}',
@@ -155,6 +181,19 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/runtime.yml"
 
+      # A column counts as used only if JMeter actually sent load (results were written).
+      # Setup errors (missing .jmx, bad config, download failure) leave the rotation alone.
+      - name: Check whether the test ran
+        id: ran
+        if: ${{ !cancelled() && steps.pick.outcome == 'success' }}
+        run: |
+          if [ -s artifacts/kpi.jtl ] && [ "$(wc -l < artifacts/kpi.jtl)" -gt 1 ]; then
+            echo "ran=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ran=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No test results were written, so the column is not marked as used; the next run will use it again."
+          fi
+
       - name: Upload test results
         if: ${{ !cancelled() && steps.pick.outcome == 'success' }}
         uses: actions/upload-artifact@v4
@@ -170,7 +209,7 @@ jobs:
           retention-days: 30
 
       - name: Commit rotation state
-        if: ${{ !cancelled() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure') }}
+        if: ${{ !cancelled() && steps.ran.outputs.ran == 'true' }}
         env:
           TEST_ID: ${{ steps.pick.outputs.test_id }}
           COL: ${{ steps.pick.outputs.column }}
