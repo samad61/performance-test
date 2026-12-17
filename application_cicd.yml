@@ -7,7 +7,7 @@ execution:
 
 scenarios:
   performance-test:
-    script: jmeter/performance-test.jmx
+    script: performance-test.jmx
 
 modules:
   jmeter:
