@@ -1,5 +1,16 @@
 {
-  "last_column_index": -1,
-  "last_column": null,
-  "history": []
+  "last_test_no": 1,
+  "last_column_index": 0,
+  "last_column": "A",
+  "history": [
+    {
+      "test": "TEST-01",
+      "column": "A",
+      "rows": 1501,
+      "forced": false,
+      "build": "",
+      "run_id": "50173149028",
+      "at": "2026-12-17T22:29:11Z"
+    }
+  ]
 }
