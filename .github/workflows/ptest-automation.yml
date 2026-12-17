@@ -1,36 +1,208 @@
-# This is a basic workflow to help you get started with Actions
+name: Ptest Automation
+run-name: Performance test (${{ inputs.test_column != '' && format('column {0}', inputs.test_column) || 'next column' }}) by @${{ github.actor }}
 
-name: CI
+# One job, in this order:
+#   1. select_column.py picks the users.csv column for this run
+#      (TEST-01 -> A, TEST-02 -> B, TEST-03 -> C, TEST-04 -> D, TEST-05 -> A, ...)
+#      and writes selected_users.csv (that column, all rows).
+#   2. Taurus runs performance-test.jmx with application_cicd.yml and reports to BlazeMeter
+#      as TEST-NN_<column>.
+#   3. column-state.json is committed, so the next run moves on to the next column.
+#      A failed test still counts as run; a cancelled one does not (its column is reused).
 
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
-  push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test_column:
+        description: 'users.csv column for this run (e.g. C). Empty = next column in rotation'
+        type: string
+        required: false
+      build_no:
+        description: 'Build number (optional, recorded in column-state.json)'
+        type: string
+        required: false
+      concurrency:
+        description: 'Threads (optional, overrides application_cicd.yml)'
+        type: string
+        required: false
+      hold_for:
+        description: 'Test length, e.g. 15m (optional, overrides application_cicd.yml)'
+        type: string
+        required: false
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+# One test at a time per branch: runs queue instead of sharing a column or load-testing
+# in parallel. (GitHub keeps one pending run; a newer click replaces an older pending one,
+# which has not used a column yet.)
+concurrency:
+  group: ptest-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # commit column-state.json
+
 jobs:
-  # This workflow contains a single job called "build"
-  build:
-    # The type of runner that the job will run on
+  performance-test:
+    name: Performance test
     runs-on: ubuntu-latest
-
-    # Steps represent a sequence of tasks that will be executed as part of the job
+    timeout-minutes: 120
+    env:
+      FORCED_COLUMN: ${{ inputs.test_column }}
+      BUILD: ${{ inputs.build_no }}
+      THREADS_IN: ${{ inputs.concurrency }}
+      HOLD_IN: ${{ inputs.hold_for }}
+      REF: ${{ github.ref_name }}
+      RUN_ID: ${{ github.run_id }}
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v4
+      - name: Check out the latest commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}   # latest column-state.json, even if this run was queued
 
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
 
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache JMeter
+        uses: actions/cache@v4
+        with:
+          path: ~/.bzt
+          key: bzt-${{ runner.os }}-${{ hashFiles('requirements.txt', 'application_cicd.yml') }}
+
+      - name: Install Taurus
+        run: pip install -r requirements.txt
+
+      - name: Check inputs and secrets
+        id: check
+        env:
+          BZ_ID: ${{ secrets.BLAZEMETER_API_KEY_ID }}
+          BZ_SECRET: ${{ secrets.BLAZEMETER_API_KEY_SECRET }}
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          set -euo pipefail
+          [ -n "$BZ_ID" ] && [ -n "$BZ_SECRET" ] || { echo "::error::Add the BLAZEMETER_API_KEY_ID and BLAZEMETER_API_KEY_SECRET repository secrets"; exit 1; }
+          if [ -n "$THREADS_IN" ]; then
+            [[ "$THREADS_IN" =~ ^[1-9][0-9]*$ ]] || { echo "::error::concurrency must be a whole number"; exit 1; }
+            threads="$THREADS_IN"
+          else
+            threads=$(yq '.execution[0].concurrency // 1' application_cicd.yml)
+          fi
+          if [ -n "$HOLD_IN" ]; then
+            [[ "$HOLD_IN" =~ ^[0-9]+[smh]?$ ]] || { echo "::error::hold_for must look like 900, 15m or 1h"; exit 1; }
+          fi
+          [ -f performance-test.jmx ] || { echo "::error::Missing performance-test.jmx"; exit 1; }
+          grep -qE 'users_file|selected_users\.csv' performance-test.jmx || \
+            echo "::warning::performance-test.jmx does not read selected_users.csv; set its CSV Data Set Config filename to \${__P(users_file,selected_users.csv)}"
+          grep -q 'JSR223' performance-test.jmx && \
+            echo "::warning::performance-test.jmx still contains JSR223 elements; remove the old column-loading scripts"
+          echo "threads=$threads" >> "$GITHUB_OUTPUT"
+
+      - name: Pick column and generate selected_users.csv
+        id: pick
+        env:
+          THREADS: ${{ steps.check.outputs.threads }}
+        run: |
+          python3 select_column.py --column "$FORCED_COLUMN" --build "$BUILD" \
+            --run-id "$RUN_ID" --min-rows "$THREADS"
+
+      - name: Write run-time Taurus config (secrets, not committed)
+        env:
+          BZ_ID: ${{ secrets.BLAZEMETER_API_KEY_ID }}
+          BZ_SECRET: ${{ secrets.BLAZEMETER_API_KEY_SECRET }}
+          USER_PASSWORD: ${{ secrets.PTEST_USER_PASSWORD }}
+          TEST_ID: ${{ steps.pick.outputs.test_id }}
+          COL: ${{ steps.pick.outputs.column }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY' > "$RUNNER_TEMP/runtime.yml"
+          import json, os
+          ws = os.environ["GITHUB_WORKSPACE"]
+          props = {"users_file": os.path.join(ws, "selected_users.csv")}
+          if os.environ.get("USER_PASSWORD"):          # only when the secret is set
+              props["user_password"] = os.environ["USER_PASSWORD"]
+          cfg = {
+              "modules": {
+                  "blazemeter": {
+                      "token": f'{os.environ["BZ_ID"]}:{os.environ["BZ_SECRET"]}',
+                      "report-name": f'{os.environ["TEST_ID"]}_{os.environ["COL"]}',
+                  },
+                  "jmeter": {"properties": props},
+              },
+              "reporting": [{"module": "blazemeter"}],
+          }
+          print(json.dumps(cfg, indent=2))   # JSON is valid YAML
+          PY
+
+      - name: Run performance test
+        id: test
+        env:
+          TEST_ID: ${{ steps.pick.outputs.test_id }}
+          COL: ${{ steps.pick.outputs.column }}
+        run: |
+          set -euo pipefail
+          overrides=()
+          [ -n "$THREADS_IN" ] && overrides+=(-o "execution.0.concurrency=$THREADS_IN")
+          [ -n "$HOLD_IN" ] && overrides+=(-o "execution.0.hold-for=$HOLD_IN")
+          echo "Running $TEST_ID with column $COL"
+          bzt application_cicd.yml "$RUNNER_TEMP/runtime.yml" "${overrides[@]}" 2>&1 | tee "$RUNNER_TEMP/bzt-console.log"
+
+      - name: Remove run-time config
+        if: always()
+        run: rm -f "$RUNNER_TEMP/runtime.yml"
+
+      - name: Upload test results
+        if: ${{ !cancelled() && steps.pick.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ steps.pick.outputs.test_id }}-${{ steps.pick.outputs.column }}
+          # Allow-list: Taurus also writes config and property files that hold the secrets.
+          path: |
+            artifacts/*.jtl
+            artifacts/jmeter.log
+            artifacts/final-stats.csv
+            artifacts/modified_*.jmx
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Commit rotation state
+        if: ${{ !cancelled() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure') }}
+        env:
+          TEST_ID: ${{ steps.pick.outputs.test_id }}
+          COL: ${{ steps.pick.outputs.column }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add column-state.json
+          git diff --cached --quiet && { echo "Nothing to commit."; exit 0; }
+          git commit -m "ptest: $TEST_ID used column $COL (run $RUN_ID) [skip ci]"
+          for attempt in 1 2 3; do
+            if git pull --rebase origin "$REF" && git push origin "HEAD:$REF"; then exit 0; fi
+            git rebase --abort 2>/dev/null || true
+            echo "Push attempt $attempt failed, retrying"
+            sleep 5
+          done
+          echo "::error::Could not push column-state.json to $REF. If the branch is protected, let github-actions[bot] bypass the rule."
+          exit 1
+
+      - name: Summary
+        if: ${{ !cancelled() && steps.pick.outcome == 'success' }}
+        env:
+          TEST_ID: ${{ steps.pick.outputs.test_id }}
+          COL: ${{ steps.pick.outputs.column }}
+          ROWS: ${{ steps.pick.outputs.rows }}
+          RESULT: ${{ steps.test.outcome }}
+        run: |
+          {
+            echo "### $TEST_ID: column **$COL** ($ROWS usernames), test result: **$RESULT**"
+            link=$(grep -oE 'https://a\.blazemeter\.com/app/[^ ]+' "$RUNNER_TEMP/bzt-console.log" 2>/dev/null | tail -1 || true)
+            [ -n "$link" ] && echo "BlazeMeter report: $link"
+            if [ -f artifacts/final-stats.csv ]; then
+              echo; echo '```'; cut -d, -f1-12 artifacts/final-stats.csv | column -s, -t; echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
