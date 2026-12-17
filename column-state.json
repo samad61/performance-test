@@ -1,7 +1,7 @@
 {
-  "last_test_no": 1,
-  "last_column_index": 0,
-  "last_column": "A",
+  "last_test_no": 2,
+  "last_column_index": 1,
+  "last_column": "B",
   "history": [
     {
       "test": "TEST-01",
@@ -11,6 +11,15 @@
       "build": "",
       "run_id": "50173149028",
       "at": "2026-12-17T22:29:11Z"
+    },
+    {
+      "test": "TEST-02",
+      "column": "B",
+      "rows": 1501,
+      "forced": false,
+      "build": "",
+      "run_id": "50175352059",
+      "at": "2026-12-17T22:41:53Z"
     }
   ]
 }
