@@ -43,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          CSV_FILE="data/master.csv"
+          CSV_FILE="data/users.csv"
 
           echo "Checking CSV file: $CSV_FILE"
 
