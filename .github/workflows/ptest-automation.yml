@@ -1,7 +1,7 @@
 
 name: Ptest Automation Workflow
 
-run-name: "Performance Test - mcat-mrs2 - @${{ github.actor }}"
+run-name: "Performance Test - performance-test - @${{ github.actor }}"
 
 on:
   workflow_dispatch:
@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 60
 
     env:
-      APP_NAME: mcat-mrs2
+      APP_NAME: performance-test
       BUILD_NO: ${{ inputs.build_no }}
       BLAZEMETER_API_KEY: ${{ secrets.BLAZEMETER_API_KEY }}
       BLAZEMETER_TEST_ID: ${{ secrets.BLAZEMETER_TEST_ID }}
