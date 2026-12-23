@@ -1,1 +1,36 @@
 
+
+---
+settings:
+  artifacts-dir: artifacts
+
+execution:
+  - executor: jmeter
+    scenario: performance-test
+    concurrency: 5
+    ramp-up: 30s
+    hold-for: 5m
+
+scenarios:
+  performance-test:
+    script: jmeter/performance-test.jmx
+
+    properties:
+      testdata.file: data/selected-users.csv
+
+modules:
+  jmeter:
+    memory-xmx: 2G
+    log-level: WARN
+
+  blazemeter:
+    token: ${BLAZEMETER_API_KEY}
+    test: ${BLAZEMETER_TEST_ID}
+    project: ${BLAZEMETER_PROJECT_ID}
+
+provisioning: cloud
+
+reporting:
+  - module: final-stats
+
+  - module: console
