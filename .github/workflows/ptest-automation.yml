@@ -1,215 +1,255 @@
-name: Ptest Automation
-run-name: Performance test (next column) by @${{ github.actor }}
 
-# One job, in this order:
-#   1. select_column.py picks the next users.csv column automatically, no input needed
-#      (TEST-01 -> A, TEST-02 -> B, TEST-03 -> C, TEST-04 -> D, TEST-05 -> A, ...)
-#      and writes selected_users.csv (that column, all rows).
-#   2. Taurus runs performance-test.jmx with application_cicd.yml and reports to BlazeMeter
-#      as TEST-NN_<column>.
-#   3. column-state.json is committed, so the next run moves on to the next column.
-#      A column counts as used once JMeter has sent load (even if pass/fail criteria fail).
-#      Setup errors and cancelled runs leave it for the next run.
+name: AWS QA Performance Testing
 
 on:
-  workflow_dispatch:   # Run workflow button, no inputs: the column is picked automatically
+  push:
+    branches:
+      - main
 
-# One test at a time per branch: runs queue instead of sharing a column or load-testing
-# in parallel. (GitHub keeps one pending run; a newer click replaces an older pending one,
-# which has not used a column yet.)
+  workflow_dispatch:
+
+# Prevent simultaneous runs from selecting the same CSV column
 concurrency:
-  group: ptest-${{ github.ref_name }}
+  group: aws-qa-performance-testing
   cancel-in-progress: false
 
-permissions:
-  contents: write   # commit column-state.json
-
 jobs:
+
+  # =====================================================
+  # 1. AWS QA PERFORMANCE TEST
+  # =====================================================
   performance-test:
-    name: Performance test
+    name: AWS QA Performance Test
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      REF: ${{ github.ref_name }}
-      RUN_ID: ${{ github.run_id }}
+
+    permissions:
+      contents: write
+
+    # Expose selected CSV column to notification job
+    outputs:
+      column: ${{ steps.select.outputs.column }}
+
     steps:
-      - name: Check out the latest commit
+
+      # 1. Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}   # latest column-state.json, even if this run was queued
+          fetch-depth: 0
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          cache: pip
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Cache JMeter
-        uses: actions/cache@v4
-        with:
-          path: ~/.bzt
-          key: bzt-${{ runner.os }}-${{ hashFiles('requirements.txt', 'application_cicd.yml') }}
-
-      - name: Install Taurus
-        run: pip install -r requirements.txt
-
-      - name: Check config and secrets
-        id: check
-        env:
-          BZ_ID: ${{ secrets.BLAZEMETER_API_KEY_ID }}
-          BZ_SECRET: ${{ secrets.BLAZEMETER_API_KEY_SECRET }}
+      # 2. Validate CSV file
+      - name: Validate JMeter CSV File
+        shell: bash
         run: |
           set -euo pipefail
-          [ -n "$BZ_ID" ] && [ -n "$BZ_SECRET" ] || { echo "::error::Add the BLAZEMETER_API_KEY_ID and BLAZEMETER_API_KEY_SECRET repository secrets"; exit 1; }
-          # Thread count from application_cicd.yml (execution: may be a list or a single block)
-          threads=$(python3 -c "import yaml; e=yaml.safe_load(open('application_cicd.yml')).get('execution') or {}; e=e[0] if isinstance(e,list) else e; print(int(e.get('concurrency') or 1))")
-          # The .jmx Taurus will load = the "script:" in application_cicd.yml (relative to the repo root)
-          jmx=$(python3 - <<'PY'
-          import yaml
-          def find(node):
-              if isinstance(node, dict):
-                  if isinstance(node.get("script"), str):
-                      return node["script"]
-                  node = list(node.values())
-              if isinstance(node, list):
-                  for item in node:
-                      found = find(item)
-                      if found:
-                          return found
-              return ""
-          print(find(yaml.safe_load(open("application_cicd.yml"))))
-          PY
-          )
-          [ -n "$jmx" ] || { echo "::error::No 'script:' found in application_cicd.yml"; exit 1; }
-          if [ ! -f "$jmx" ]; then
-            echo "::error::application_cicd.yml points to '$jmx', which is not in the repo. Found: $(git ls-files '*.jmx' | tr '\n' ' ')"
+
+          CSV_FILE="data/master.csv"
+
+          echo "Checking CSV file: $CSV_FILE"
+
+          if [ ! -f "$CSV_FILE" ]; then
+            echo "ERROR: CSV file not found!"
             exit 1
           fi
-          grep -qE 'users_file|selected_users\.csv' "$jmx" || \
-            echo "::warning::$jmx does not read selected_users.csv; set its CSV Data Set Config filename to \${__P(users_file,selected_users.csv)}"
-          if grep -q 'JSR223' "$jmx"; then
-            echo "::warning::$jmx still contains JSR223 elements; remove the old column-loading scripts"
-          fi
-          echo "Test plan: $jmx"
-          echo "threads=$threads" >> "$GITHUB_OUTPUT"
 
-      - name: Pick column and generate selected_users.csv
-        id: pick
-        env:
-          THREADS: ${{ steps.check.outputs.threads }}
-        run: |
-          python3 select_column.py --run-id "$RUN_ID" --min-rows "$THREADS"
-
-      - name: Write run-time Taurus config (secrets, not committed)
-        env:
-          BZ_ID: ${{ secrets.BLAZEMETER_API_KEY_ID }}
-          BZ_SECRET: ${{ secrets.BLAZEMETER_API_KEY_SECRET }}
-          USER_PASSWORD: ${{ secrets.PTEST_USER_PASSWORD }}
-          TEST_ID: ${{ steps.pick.outputs.test_id }}
-          COL: ${{ steps.pick.outputs.column }}
-        run: |
-          set -euo pipefail
-          umask 077
-          python3 - <<'PY' > "$RUNNER_TEMP/runtime.yml"
-          import json, os
-          ws = os.environ["GITHUB_WORKSPACE"]
-          props = {"users_file": os.path.join(ws, "selected_users.csv")}
-          if os.environ.get("USER_PASSWORD"):          # only when the secret is set
-              props["user_password"] = os.environ["USER_PASSWORD"]
-          cfg = {
-              # fixed folder, so the upload and checks below always find the results
-              "settings": {"artifacts-dir": os.path.join(ws, "artifacts")},
-              "modules": {
-                  "blazemeter": {
-                      "token": f'{os.environ["BZ_ID"]}:{os.environ["BZ_SECRET"]}',
-                      "report-name": f'{os.environ["TEST_ID"]}_{os.environ["COL"]}',
-                  },
-                  "jmeter": {"properties": props},
-              },
-              "reporting": [{"module": "blazemeter"}],
-          }
-          print(json.dumps(cfg, indent=2))   # JSON is valid YAML
-          PY
-
-      - name: Run performance test
-        id: test
-        env:
-          TEST_ID: ${{ steps.pick.outputs.test_id }}
-          COL: ${{ steps.pick.outputs.column }}
-        run: |
-          set -euo pipefail
-          echo "Running $TEST_ID with column $COL"
-          bzt application_cicd.yml "$RUNNER_TEMP/runtime.yml" 2>&1 | tee "$RUNNER_TEMP/bzt-console.log"
-
-      - name: Remove run-time config
-        if: always()
-        run: rm -f "$RUNNER_TEMP/runtime.yml"
-
-      # A column counts as used only if JMeter actually sent load (results were written).
-      # Setup errors (missing .jmx, bad config, download failure) leave the rotation alone.
-      - name: Check whether the test ran
-        id: ran
-        if: ${{ !cancelled() && steps.pick.outcome == 'success' }}
-        run: |
-          if [ -s artifacts/kpi.jtl ] && [ "$(wc -l < artifacts/kpi.jtl)" -gt 1 ]; then
-            echo "ran=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ran=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::No test results were written, so the column is not marked as used; the next run will use it again."
+          if [ ! -r "$CSV_FILE" ]; then
+            echo "ERROR: CSV file is not readable!"
+            exit 1
           fi
 
-      - name: Upload test results
-        if: ${{ !cancelled() && steps.pick.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: results-${{ steps.pick.outputs.test_id }}-${{ steps.pick.outputs.column }}
-          # Allow-list: Taurus also writes config and property files that hold the secrets.
-          path: |
-            artifacts/*.jtl
-            artifacts/jmeter.log
-            artifacts/final-stats.csv
-            artifacts/modified_*.jmx
-          if-no-files-found: warn
-          retention-days: 30
+          echo "CSV file validated successfully."
+          ls -lh "$CSV_FILE"
 
-      - name: Commit rotation state
-        if: ${{ !cancelled() && steps.ran.outputs.ran == 'true' }}
-        env:
-          TEST_ID: ${{ steps.pick.outputs.test_id }}
-          COL: ${{ steps.pick.outputs.column }}
+      # 3. Select next unused CSV column
+      - name: Select Next CSV Column
+        id: select
+        shell: bash
         run: |
           set -euo pipefail
+
+          echo "Selecting next unused CSV column..."
+
+          python3 scripts/select-column.py
+
+          if ! grep -q '^column=' "$GITHUB_OUTPUT"; then
+            echo "ERROR: Column output was not generated."
+            exit 1
+          fi
+
+          SELECTED_COLUMN=$(grep '^column=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d '=' -f 2-)
+
+          if [ -z "$SELECTED_COLUMN" ]; then
+            echo "ERROR: Selected column is empty."
+            exit 1
+          fi
+
+          echo "Selected column: $SELECTED_COLUMN"
+
+      # 4. Install Java, JMeter, and Taurus
+      - name: Install Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y default-jdk jmeter
+
+          python3 -m venv "$HOME/taurus-venv"
+
+          "$HOME/taurus-venv/bin/pip" install --upgrade pip
+          "$HOME/taurus-venv/bin/pip" install bzt
+
+          echo "Verifying installations..."
+
+          java -version
+          jmeter --version
+          "$HOME/taurus-venv/bin/bzt" --help > /dev/null
+
+          echo "Dependencies installed successfully."
+
+      # 5. Run Taurus performance test
+      - name: Run Taurus Performance Test
+        timeout-minutes: 120
+        shell: bash
+        env:
+          SELECTED_COLUMN: ${{ steps.select.outputs.column }}
+        run: |
+          set -euo pipefail
+
+          echo "Preparing performance test directories..."
+
+          if [ -f reports ]; then
+            rm -f reports
+          fi
+
+          if [ -f artifacts ]; then
+            rm -f artifacts
+          fi
+
+          for dir in artifacts reports; do
+            if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+              echo "ERROR: $dir exists and is not a directory."
+              exit 1
+            fi
+          done
+
+          mkdir -p artifacts reports
+
+          if [ -z "$SELECTED_COLUMN" ]; then
+            echo "ERROR: Selected CSV column is empty."
+            exit 1
+          fi
+
+          echo "Selected CSV column: $SELECTED_COLUMN"
+
+          echo "Starting Taurus performance test..."
+
+          "$HOME/taurus-venv/bin/bzt" config/test-config.yml \
+            -o modules.jmeter.properties.username_column="$SELECTED_COLUMN" \
+            -o modules.jmeter.properties.PASSWORD=""
+
+          echo "Taurus performance test completed successfully."
+
+      # 6. Mark selected column as completed
+      - name: Update Column State
+        if: success()
+        env:
+          SELECTED_COLUMN: ${{ steps.select.outputs.column }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 scripts/complete-column.py
+
+          echo "Column state updated successfully."
+
+      # 7. Commit updated column state
+      - name: Save Column State to GitHub
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add column-state.json
-          git diff --cached --quiet && { echo "Nothing to commit."; exit 0; }
-          git commit -m "ptest: $TEST_ID used column $COL (run $RUN_ID) [skip ci]"
-          for attempt in 1 2 3; do
-            if git pull --rebase origin "$REF" && git push origin "HEAD:$REF"; then exit 0; fi
-            git rebase --abort 2>/dev/null || true
-            echo "Push attempt $attempt failed, retrying"
-            sleep 5
-          done
-          echo "::error::Could not push column-state.json to $REF. If the branch is protected, let github-actions[bot] bypass the rule."
-          exit 1
 
-      - name: Summary
-        if: ${{ !cancelled() && steps.pick.outcome == 'success' }}
-        env:
-          TEST_ID: ${{ steps.pick.outputs.test_id }}
-          COL: ${{ steps.pick.outputs.column }}
-          ROWS: ${{ steps.pick.outputs.rows }}
-          RESULT: ${{ steps.test.outcome }}
-        run: |
-          {
-            echo "### $TEST_ID: column **$COL** ($ROWS usernames), test result: **$RESULT**"
-            link=$(grep -oE 'https://a\.blazemeter\.com/app/[^ ]+' "$RUNNER_TEMP/bzt-console.log" 2>/dev/null | tail -1 || true)
-            [ -n "$link" ] && echo "BlazeMeter report: $link"
-            if [ -f artifacts/final-stats.csv ]; then
-              echo; echo '```'; cut -d, -f1-12 artifacts/final-stats.csv | column -s, -t; echo '```'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          git add data/column-state.json
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Update used performance test column"
+            git push
+
+            echo "Column state committed and pushed successfully."
+          else
+            echo "No column-state changes to commit."
+          fi
+
+      # 8. Upload performance test reports
+      - name: Upload Performance Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-results-${{ steps.select.outputs.column || 'unknown' }}
+          path: |
+            artifacts/
+            reports/
+          if-no-files-found: ignore
+          retention-days: 30
+
+
+  # =====================================================
+  # 2. GMAIL SMTP EMAIL NOTIFICATION
+  # =====================================================
+  notify_email:
+    name: Send Performance Test Email
+    runs-on: ubuntu-latest
+
+    # Run after performance-test finishes
+    needs:
+      - performance-test
+
+    # Send notification for success, failure, or cancellation
+    if: ${{ always() }}
+
+    steps:
+
+      - name: Send Gmail SMTP Notification
+        uses: dawidd6/action-send-mail@v4
+
+        with:
+          server_address: smtp.gmail.com
+          server_port: 587
+
+          secure: false
+          require_tls: true
+
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+
+          from: ${{ secrets.EMAIL_FROM }}
+          to: ${{ secrets.EMAIL_TO }}
+
+          subject: "AWS QA Performance Test - ${{ needs.performance-test.result }}"
+
+          body: |
+            Hello Team,
+
+            AWS QA Performance Test execution has completed.
+
+            Application: AWS QA
+            Workflow: ${{ github.workflow }}
+            Repository: ${{ github.repository }}
+            Triggered By: ${{ github.actor }}
+
+            Selected CSV Column: ${{ needs.performance-test.outputs.column }}
+
+            Performance Test Status:
+            ${{ needs.performance-test.result }}
+
+            GitHub Actions Run:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            Please review the performance test reports in GitHub Actions.
+
+            Regards,
+            Performance Testing Team
